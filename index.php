@@ -29,8 +29,9 @@ declare(strict_types=1);
 
 define('APP_SECRET', 'CHANGE_ME_TO_A_LONG_RANDOM_SECRET');
 define('DATA_DIR', __DIR__ . '/loan_depot_data');
-define('STARTING_CREDITS', 1000);
-define('ADMIN_STARTING_CREDITS', 1000000);
+define('STARTING_CREDITS', 1000);          // default for new accounts; change it any time in Admin (real site: 0)
+define('ADMIN_STARTING_CREDITS', 1000000);  // the first account (admin) only - set to 0 BEFORE installing the real site
+define('FORCE_HTTPS', false);               // true: every http:// request is redirected to https:// (+ HSTS, secure cookies)
 
 if (!function_exists('openssl_encrypt') || !function_exists('openssl_decrypt')) {
     exit('OpenSSL extension is required.');
@@ -240,6 +241,31 @@ function init_schema(PDO $pdo): void
             ('auto_admin_id', '0');
     ");
 
+    // Settings added by the ratings / pools update (existing values are kept).
+    $pdo->exec("
+        INSERT OR IGNORE INTO settings (key, value) VALUES
+            ('pools_enabled', '1'),
+            ('rate_min_loan', '100'),
+            ('rate_min_credits', '1500'),
+            ('rate_min_age_days', '7'),
+            ('rate_prior_weight', '1'),
+            ('auto_min_weight', '9'),
+            ('rating_comments', '1');
+    ");
+    $pdo->prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('starting_credits', ?)")->execute([(string)STARTING_CREDITS]);
+
+    if (!column_exists($pdo, 'ratings', 'counted')) {
+        $pdo->exec("ALTER TABLE ratings ADD COLUMN counted INTEGER NOT NULL DEFAULT 1");
+        $pdo->exec("ALTER TABLE ratings ADD COLUMN note TEXT NOT NULL DEFAULT ''");
+    }
+
+    // Credits a pool is holding itself. New pools hand the raised credits to their creator when they activate;
+    // pools from the old version still hold everything their investors put in.
+    if (!column_exists($pdo, 'pools', 'held_amount')) {
+        $pdo->exec("ALTER TABLE pools ADD COLUMN held_amount INTEGER NOT NULL DEFAULT 0");
+        $pdo->exec("UPDATE pools SET held_amount = raised_amount WHERE status IN ('open', 'active', 'failed')");
+    }
+
     // Migrations for older versions.
     if (!column_exists($pdo, 'users', 'rating_weighted_sum')) {
         $pdo->exec("ALTER TABLE users ADD COLUMN rating_weighted_sum REAL NOT NULL DEFAULT 0");
@@ -290,6 +316,7 @@ function flash(?string $message = null): array
 {
     if ($message !== null) {
         $_SESSION['flash'][] = $message;
+        return [];
     }
 
     $messages = $_SESSION['flash'] ?? [];
@@ -379,13 +406,27 @@ function require_admin(): array
 
 function average_rating(array $user): float
 {
+    // Weighted average with a neutral starting point (3 stars, weight = rate_prior_weight).
+    // Ratings from brand-new accounts weigh 0.05, so a handful of them can't drag anyone to 5.00:
+    // it takes trusted feedback to move the average away from 3.
+    static $prior = null;
+    if ($prior === null) {
+        $prior = 1.0;
+        if (!empty($GLOBALS['DB'])) {
+            $st = db()->prepare('SELECT value FROM settings WHERE key = ?');
+            $st->execute(['rate_prior_weight']);
+            $v = $st->fetchColumn();
+            if ($v !== false) $prior = max(0.0, (float)$v);
+        }
+    }
+
     $totalWeight = (float)($user['rating_weight_total'] ?? 0);
 
     if ($totalWeight <= 0) {
         return 0.0;
     }
 
-    return round((float)($user['rating_weighted_sum'] ?? 0) / $totalWeight, 2);
+    return round(((float)($user['rating_weighted_sum'] ?? 0) + 3.0 * $prior) / ($totalWeight + $prior), 2);
 }
 
 function rating_label(array $user): string
@@ -781,7 +822,38 @@ function hasRated(int $loanId, int $raterId, int $ratedId): bool
     return (int)$st->fetchColumn() > 0;
 }
 
-function add_rating(int $loanId, int $raterId, int $ratedId, int $stars, string $comment): bool
+/* Why a rating would not count (empty string = it counts). The rating and its comment are still saved. */
+function rating_block_reason(array $loan, array $rater, int $ratedId): string
+{
+    $s = get_settings();
+    $minLoan = (int)($s['rate_min_loan'] ?? 0);
+    $minCredits = (int)($s['rate_min_credits'] ?? 0);
+    $minAge = (int)($s['rate_min_age_days'] ?? 0);
+
+    if ((int)$loan['amount'] < $minLoan) {
+        return 'the loan is smaller than ' . $minLoan . ' credits';
+    }
+
+    if ((int)$rater['credits'] < $minCredits) {
+        return 'you hold fewer than ' . $minCredits . ' credits';
+    }
+
+    if ((int)$rater['created_at'] > time() - $minAge * 86400) {
+        return 'your account is younger than ' . $minAge . ' days';
+    }
+
+    $st = db()->prepare('SELECT 1 FROM ratings WHERE rater_id = ? AND rated_id = ? AND counted = 1 LIMIT 1');
+    $st->execute([(int)$rater['id'], $ratedId]);
+
+    if ($st->fetchColumn()) {
+        return 'you already rated this user on another loan (only one rating per pair of accounts counts)';
+    }
+
+    return '';
+}
+
+/* returns '' when saved and counted, 'saved:<reason>' when saved but not counted, or 'dup' when already rated */
+function add_rating(int $loanId, int $raterId, int $ratedId, int $stars, string $comment): string
 {
     $pdo = db();
 
@@ -789,45 +861,48 @@ function add_rating(int $loanId, int $raterId, int $ratedId, int $stars, string 
         $pdo->beginTransaction();
 
         $rater = fetch_user($raterId);
+        $loan = fetch_loan($loanId);
 
-        if (!$rater) {
+        if (!$rater || !$loan) {
             $pdo->rollBack();
-            return false;
+            return 'dup';
         }
 
-        $weight = rater_weight($rater);
+        $reason = rating_block_reason($loan, $rater, $ratedId);
+        $counted = $reason === '';
+        $weight = $counted ? rater_weight($rater) : 0.0;
 
         $st = $pdo->prepare('
             INSERT OR IGNORE INTO ratings
-                (loan_id, rater_id, rated_id, stars, weight, comment, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (loan_id, rater_id, rated_id, stars, weight, comment, created_at, counted, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ');
-        $st->execute([$loanId, $raterId, $ratedId, $stars, $weight, $comment, time()]);
+        $st->execute([$loanId, $raterId, $ratedId, $stars, $weight, $comment, time(), $counted ? 1 : 0, $reason]);
 
         if ($st->rowCount() !== 1) {
             $pdo->rollBack();
-            return false;
+            return 'dup';
         }
 
-        $weightedStars = $stars * $weight;
-
-        $st = $pdo->prepare('
-            UPDATE users
-            SET rating_weighted_sum = rating_weighted_sum + ?,
-                rating_weight_total = rating_weight_total + ?,
-                rating_count = rating_count + 1
-            WHERE id = ?
-        ');
-        $st->execute([$weightedStars, $weight, $ratedId]);
+        if ($counted) {
+            $st = $pdo->prepare('
+                UPDATE users
+                SET rating_weighted_sum = rating_weighted_sum + ?,
+                    rating_weight_total = rating_weight_total + ?,
+                    rating_count = rating_count + 1
+                WHERE id = ?
+            ');
+            $st->execute([$stars * $weight, $weight, $ratedId]);
+        }
 
         $pdo->commit();
-        return true;
+        return $counted ? '' : 'saved:' . $reason;
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) {
             $pdo->rollBack();
         }
 
-        return false;
+        return 'dup';
     }
 }
 
@@ -881,6 +956,11 @@ function maybe_auto_fund(int $loanId): bool
     $maxInterest = (float)($settings['auto_max_interest'] ?? 0);
 
     if ((int)$borrower['rating_count'] < $minCount) {
+        return false;
+    }
+
+    // trusted feedback: a few ratings from brand-new accounts add up to almost nothing here
+    if ((float)$borrower['rating_weight_total'] < (float)($settings['auto_min_weight'] ?? 0)) {
         return false;
     }
 
@@ -946,6 +1026,19 @@ function run_auto_lend(): int
 | Pool helpers
 |--------------------------------------------------------------------------
 */
+
+function pools_enabled(): bool
+{
+    return (get_settings()['pools_enabled'] ?? '1') === '1';
+}
+
+/* pools the user put credits into (still visible while pools are switched off) */
+function user_has_pool_stake(int $userId, int $poolId = 0): bool
+{
+    $st = db()->prepare('SELECT 1 FROM investments WHERE user_id = ?' . ($poolId ? ' AND pool_id = ?' : '') . ' LIMIT 1');
+    $st->execute($poolId ? [$userId, $poolId] : [$userId]);
+    return (bool)$st->fetchColumn();
+}
 
 function pool_type_label(string $type): string
 {
@@ -1071,12 +1164,13 @@ function invest_pool(int $poolId, int $userId, int $amount): bool
 
         $st = $pdo->prepare("
             UPDATE pools
-            SET raised_amount = raised_amount + ?
+            SET raised_amount = raised_amount + ?,
+                held_amount = held_amount + ?
             WHERE id = ?
               AND status = 'open'
               AND raised_amount + ? <= target_amount
         ");
-        $st->execute([$amount, $poolId, $amount]);
+        $st->execute([$amount, $amount, $poolId, $amount]);
 
         if ($st->rowCount() !== 1) {
             $pdo->rollBack();
@@ -1104,6 +1198,14 @@ function invest_pool(int $poolId, int $userId, int $amount): bool
                   AND status = 'open'
             ");
             $st->execute([time(), $maturesAt, $poolId]);
+
+            // the pool is full: the raised credits go to its creator, who runs the drop-shipping / bond
+            // and pays the investors back (plus interest) from their own balance at maturity
+            if ($st->rowCount() === 1) {
+                $st = $pdo->prepare('UPDATE users SET credits = credits + (SELECT held_amount FROM pools WHERE id = ?) WHERE id = ?');
+                $st->execute([$poolId, (int)$pool['creator_id']]);
+                $pdo->prepare('UPDATE pools SET held_amount = 0 WHERE id = ?')->execute([$poolId]);
+            }
         }
 
         $pdo->commit();
@@ -1117,83 +1219,96 @@ function invest_pool(int $poolId, int $userId, int $amount): bool
     }
 }
 
-function mature_pool(int $poolId, bool $force = false): bool
+/* Pays a pool out. The money comes from what the pool still holds + the creator's balance: nothing is created.
+   $toPay = the total to pay investors; returns '' on success or an error message. */
+function pool_payout(PDO $pdo, array $pool, int $toPay, string $newStatus): string
+{
+    $raised = (int)$pool['raised_amount'];
+    $held = max(0, (int)$pool['held_amount']);
+    $fromCreator = max(0, $toPay - $held);
+
+    if ($fromCreator > 0) {
+        $st = $pdo->prepare('UPDATE users SET credits = credits - ? WHERE id = ? AND credits >= ?');
+        $st->execute([$fromCreator, (int)$pool['creator_id'], $fromCreator]);
+
+        if ($st->rowCount() !== 1) {
+            $creator = fetch_user((int)$pool['creator_id']);
+            return 'the pool creator (' . ($creator['username'] ?? '?') . ') has ' . number_format((int)($creator['credits'] ?? 0))
+                . ' credits but this needs ' . number_format($fromCreator) . ' from them';
+        }
+    }
+
+    if ($held > $toPay) {   // a pool that holds more than it pays out (refund of a partly paid pool): rest to the creator
+        $pdo->prepare('UPDATE users SET credits = credits + ? WHERE id = ?')->execute([$held - $toPay, (int)$pool['creator_id']]);
+    }
+
+    $st = $pdo->prepare('SELECT user_id, SUM(amount) AS total_amount FROM investments WHERE pool_id = ? GROUP BY user_id ORDER BY user_id');
+    $st->execute([(int)$pool['id']]);
+    $investors = $st->fetchAll(PDO::FETCH_ASSOC);
+
+    $paid = 0;
+    $last = count($investors) - 1;
+
+    foreach ($investors as $i => $investor) {
+        // pro rata; the last investor gets the rounding remainder so exactly $toPay leaves the pool
+        $share = $i === $last ? $toPay - $paid : (int)floor(((float)$investor['total_amount'] / $raised) * $toPay);
+        $paid += $share;
+
+        if ($share > 0) {
+            $pdo->prepare('UPDATE users SET credits = credits + ? WHERE id = ?')->execute([$share, (int)$investor['user_id']]);
+        }
+    }
+
+    $st = $pdo->prepare("UPDATE pools SET status = ?, matured_at = ?, held_amount = 0 WHERE id = ? AND status = ?");
+    $st->execute([$newStatus, time(), (int)$pool['id'], (string)$pool['status']]);
+
+    return $st->rowCount() === 1 ? '' : 'the pool changed - try again';
+}
+
+function mature_pool(int $poolId, bool $force = false): string
 {
     $pdo = db();
 
     try {
         $pdo->beginTransaction();
 
-        $st = $pdo->prepare("
-            SELECT *
-            FROM pools
-            WHERE id = ?
-              AND status = 'active'
-            LIMIT 1
-        ");
+        $st = $pdo->prepare("SELECT * FROM pools WHERE id = ? AND status = 'active' LIMIT 1");
         $st->execute([$poolId]);
         $pool = $st->fetch(PDO::FETCH_ASSOC);
 
         if (!$pool) {
             $pdo->rollBack();
-            return false;
+            return 'it must be active';
         }
 
         if (!$force && (int)$pool['matures_at'] > time()) {
             $pdo->rollBack();
-            return false;
+            return 'it is not due yet (tick force to mature it early)';
         }
 
         $raised = (int)$pool['raised_amount'];
 
         if ($raised <= 0) {
             $pdo->rollBack();
-            return false;
+            return 'nothing was raised';
         }
 
         $totalPayout = (int)round($raised * (1 + ((float)$pool['interest_pct'] / 100)));
+        $err = pool_payout($pdo, $pool, $totalPayout, 'matured');
 
-        $st = $pdo->prepare('
-            SELECT user_id, SUM(amount) AS total_amount
-            FROM investments
-            WHERE pool_id = ?
-            GROUP BY user_id
-        ');
-        $st->execute([$poolId]);
-        $investors = $st->fetchAll(PDO::FETCH_ASSOC);
-
-        foreach ($investors as $investor) {
-            $invested = (float)$investor['total_amount'];
-            $share = (int)floor(($invested / $raised) * $totalPayout);
-
-            if ($share > 0) {
-                $st = $pdo->prepare('UPDATE users SET credits = credits + ? WHERE id = ?');
-                $st->execute([$share, (int)$investor['user_id']]);
-            }
-        }
-
-        $st = $pdo->prepare("
-            UPDATE pools
-            SET status = 'matured',
-                matured_at = ?
-            WHERE id = ?
-              AND status = 'active'
-        ");
-        $st->execute([time(), $poolId]);
-
-        if ($st->rowCount() !== 1) {
+        if ($err !== '') {
             $pdo->rollBack();
-            return false;
+            return $err;
         }
 
         $pdo->commit();
-        return true;
+        return '';
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) {
             $pdo->rollBack();
         }
 
-        return false;
+        return 'database error';
     }
 }
 
@@ -1210,7 +1325,9 @@ function fail_pool(int $poolId): bool
     return $st->rowCount() === 1;
 }
 
-function refund_pool(int $poolId): bool
+/* Principal back to investors. Before activation the pool still holds it; after activation it comes back
+   from the creator. $partial: if the creator can't cover all of it, pay out pro rata what they have. */
+function refund_pool(int $poolId, bool $partial = false): string
 {
     $pdo = db();
 
@@ -1230,49 +1347,31 @@ function refund_pool(int $poolId): bool
 
         if (!$pool) {
             $pdo->rollBack();
-            return false;
+            return 'it has nothing to refund';
         }
 
-        $st = $pdo->prepare('
-            SELECT user_id, SUM(amount) AS total_amount
-            FROM investments
-            WHERE pool_id = ?
-            GROUP BY user_id
-        ');
-        $st->execute([$poolId]);
-        $investors = $st->fetchAll(PDO::FETCH_ASSOC);
+        $toPay = (int)$pool['raised_amount'];
 
-        foreach ($investors as $investor) {
-            $refund = (int)$investor['total_amount'];
-
-            if ($refund > 0) {
-                $st = $pdo->prepare('UPDATE users SET credits = credits + ? WHERE id = ?');
-                $st->execute([$refund, (int)$investor['user_id']]);
-            }
+        if ($partial) {
+            $creator = fetch_user((int)$pool['creator_id']);
+            $toPay = min($toPay, max(0, (int)$pool['held_amount']) + max(0, (int)($creator['credits'] ?? 0)));
         }
 
-        $st = $pdo->prepare("
-            UPDATE pools
-            SET status = 'refunded',
-                matured_at = ?
-            WHERE id = ?
-              AND status IN ('open', 'active', 'failed')
-        ");
-        $st->execute([time(), $poolId]);
+        $err = pool_payout($pdo, $pool, $toPay, 'refunded');
 
-        if ($st->rowCount() !== 1) {
+        if ($err !== '') {
             $pdo->rollBack();
-            return false;
+            return $err;
         }
 
         $pdo->commit();
-        return true;
+        return $toPay < (int)$pool['raised_amount'] ? 'partial:' . $toPay : '';
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) {
             $pdo->rollBack();
         }
 
-        return false;
+        return 'database error';
     }
 }
 
@@ -1314,7 +1413,7 @@ function handle_post(): void
 
             $userCount = (int)db()->query('SELECT COUNT(*) FROM users')->fetchColumn();
             $isAdmin = ($userCount === 0);
-            $credits = $isAdmin ? ADMIN_STARTING_CREDITS : STARTING_CREDITS;
+            $credits = $isAdmin ? ADMIN_STARTING_CREDITS : max(0, (int)(get_settings()['starting_credits'] ?? STARTING_CREDITS));
 
             $st = db()->prepare('
                 INSERT INTO users
@@ -1525,17 +1624,20 @@ function handle_post(): void
                 redirect(url(['page' => 'loan', 'id' => $loanId]));
             }
 
-            $comment = trim((string)($_POST['comment'] ?? ''));
+            $comment = (get_settings()['rating_comments'] ?? '1') === '1' ? trim((string)($_POST['comment'] ?? '')) : '';
             if (function_exists('mb_substr')) {
                 $comment = mb_substr($comment, 0, 500);
             } else {
                 $comment = substr($comment, 0, 500);
             }
 
-            if (add_rating($loanId, (int)$user['id'], $ratedId, $stars, $comment)) {
+            $res = add_rating($loanId, (int)$user['id'], $ratedId, $stars, $comment);
+            if ($res === '') {
                 flash('Rating saved. Rating weight is based on your feedback rating.');
-            } else {
+            } elseif ($res === 'dup') {
                 flash('You already rated this user for this loan.');
+            } else {
+                flash('Rating saved with your comment, but it does not count toward their score: ' . substr($res, 6) . '.');
             }
 
             redirect(url(['page' => 'loan', 'id' => $loanId]));
@@ -1564,6 +1666,19 @@ function handle_post(): void
             set_setting('auto_admin_id', (string)$autoAdminId);
 
             flash('Automatic lending settings saved.');
+            redirect(url(['page' => 'admin']));
+
+        case 'admin_save_trust':
+            require_admin();
+            set_setting('pools_enabled', isset($_POST['pools_enabled']) ? '1' : '0');
+            set_setting('rate_min_loan', (string)max(0, (int)($_POST['rate_min_loan'] ?? 0)));
+            set_setting('rate_min_credits', (string)max(0, (int)($_POST['rate_min_credits'] ?? 0)));
+            set_setting('rate_min_age_days', (string)max(0, min(3650, (int)($_POST['rate_min_age_days'] ?? 0))));
+            set_setting('rate_prior_weight', (string)max(0.0, min(100.0, (float)($_POST['rate_prior_weight'] ?? 1))));
+            set_setting('auto_min_weight', (string)max(0.0, (float)($_POST['auto_min_weight'] ?? 0)));
+            set_setting('starting_credits', (string)max(0, (int)($_POST['starting_credits'] ?? 0)));
+            set_setting('rating_comments', isset($_POST['rating_comments']) ? '1' : '0');
+            flash('Pool and rating settings saved.');
             redirect(url(['page' => 'admin']));
 
         case 'admin_grant_credits':
@@ -1621,6 +1736,11 @@ function handle_post(): void
 
         case 'create_pool':
             $admin = require_admin();
+
+            if (!pools_enabled()) {
+                flash('Pools are switched off (Admin page).');
+                redirect(url(['page' => 'admin']));
+            }
 
             $title = trim((string)($_POST['title'] ?? ''));
             $type = (string)($_POST['type'] ?? '');
@@ -1683,6 +1803,11 @@ function handle_post(): void
         case 'invest_pool':
             $user = require_user();
             $poolId = (int)($_POST['pool_id'] ?? 0);
+
+            if (!pools_enabled()) {
+                flash('Pools are switched off right now.');
+                redirect(url(['page' => 'dashboard']));
+            }
             $amount = (int)($_POST['amount'] ?? 0);
 
             if ($amount <= 0 || $amount > 1000000000) {
@@ -1703,11 +1828,8 @@ function handle_post(): void
             $poolId = (int)($_POST['pool_id'] ?? 0);
             $force = isset($_POST['force']);
 
-            if (mature_pool($poolId, $force)) {
-                flash('Pool matured and investors were paid.');
-            } else {
-                flash('Could not mature pool. It must be active and due, unless force is checked.');
-            }
+            $err = mature_pool($poolId, $force);
+            flash($err === '' ? 'Pool matured and investors were paid (from the pool creator\'s balance).' : 'Could not mature pool: ' . $err . '.');
 
             redirect(url(['page' => 'pool', 'id' => $poolId]));
 
@@ -1727,10 +1849,13 @@ function handle_post(): void
             require_admin();
             $poolId = (int)($_POST['pool_id'] ?? 0);
 
-            if (refund_pool($poolId)) {
+            $err = refund_pool($poolId, isset($_POST['partial']));
+            if ($err === '') {
                 flash('Pool refunded principal to investors.');
+            } elseif (str_starts_with($err, 'partial:')) {
+                flash('Partial refund: ' . number_format((int)substr($err, 8)) . ' credits paid out pro rata (all the creator had).');
             } else {
-                flash('Could not refund pool.');
+                flash('Could not refund pool: ' . $err . '. To pay out what the creator has, tick "partial refund".');
             }
 
             redirect(url(['page' => 'pool', 'id' => $poolId]));
@@ -1919,7 +2044,7 @@ function render_header(?array $user, string $title = 'Loan Depot'): void
 
         <?php if ($user): ?>
             <a href="<?= e(url(['page' => 'dashboard'])) ?>">Dashboard</a>
-            <a href="<?= e(url(['page' => 'pools'])) ?>">Pools</a>
+            <?php if (pools_enabled() || !empty($user['is_admin']) || user_has_pool_stake((int)$user['id'])): ?><a href="<?= e(url(['page' => 'pools'])) ?>">Pools</a><?php endif; ?>
 
             <?php if ($user['is_admin']): ?>
                 <a href="<?= e(url(['page' => 'admin'])) ?>">Admin</a>
@@ -2337,8 +2462,10 @@ function render_loan(array $user, array $loan): void
                     <option value="1">1 - Bad</option>
                 </select>
 
+                <?php if ((get_settings()['rating_comments'] ?? '1') === '1'): ?>
                 <label for="comment">Comment</label>
                 <textarea id="comment" name="comment" maxlength="500" placeholder="Optional feedback"></textarea>
+                <?php endif; ?>
 
                 <p>
                     <button class="btn">Save Rating</button>
@@ -2360,7 +2487,7 @@ function render_loan(array $user, array $loan): void
                         <th>Rated</th>
                         <th>Stars</th>
                         <th>Weight</th>
-                        <th>Comment</th>
+                        <?php if ((get_settings()['rating_comments'] ?? '1') === '1'): ?><th>Comment</th><?php endif; ?>
                         <th>Date</th>
                     </tr>
                 </thead>
@@ -2370,8 +2497,8 @@ function render_loan(array $user, array $loan): void
                             <td><?= e($rating['rater_name']) ?></td>
                             <td><?= e($rating['rated_name']) ?></td>
                             <td><?= e(str_repeat('★', (int)$rating['stars'])) ?><?= e(str_repeat('☆', 5 - (int)$rating['stars'])) ?></td>
-                            <td><?= e(number_format((float)$rating['weight'], 2)) ?></td>
-                            <td><?= e($rating['comment']) ?></td>
+                            <td><?= e(number_format((float)$rating['weight'], 2)) ?><?php if (isset($rating['counted']) && !(int)$rating['counted']): ?><br><small class="muted" title="<?= e($rating['note'] ?? '') ?>">not counted</small><?php endif; ?></td>
+                            <?php if ((get_settings()['rating_comments'] ?? '1') === '1'): ?><td><?= e($rating['comment']) ?></td><?php endif; ?>
                             <td><?= e(date('Y-m-d H:i', (int)$rating['created_at'])) ?></td>
                         </tr>
                     <?php endforeach; ?>
@@ -2387,9 +2514,17 @@ function render_pools(array $user): void
 {
     $pools = all_pools();
 
+    if (!pools_enabled() && !$user['is_admin']) {
+        $pools = array_values(array_filter($pools, fn($p) => user_has_pool_stake((int)$user['id'], (int)$p['id'])));
+    }
+
     render_header($user, 'Pools');
 ?>
-    <?php if ($user['is_admin']): ?>
+    <?php if (!pools_enabled()): ?>
+        <div class="card"><p class="muted" style="margin:0"><strong>Pools are switched off.</strong>
+            <?= $user['is_admin'] ? 'Switch them back on in Admin. Pools that still hold credits are listed here so you can mature or refund them.' : 'Pools you put credits into are still listed here.' ?></p></div>
+    <?php endif; ?>
+    <?php if ($user['is_admin'] && pools_enabled()): ?>
         <div class="card">
             <h2>Create Money Pool</h2>
 
@@ -2511,7 +2646,23 @@ function render_pool(array $user, array $pool): void
         </p>
     </div>
 
-    <?php if ($pool['status'] === 'open' && $remaining > 0): ?>
+    <?php
+        $creatorRow = fetch_user((int)$pool['creator_id']);
+        $payoutDue = (int)round((int)$pool['raised_amount'] * (1 + ((float)$pool['interest_pct'] / 100)));
+    ?>
+    <?php if (in_array($pool['status'], ['open', 'active', 'failed'], true)): ?>
+    <div class="card">
+        <h2>Where the credits are</h2>
+        <p class="muted" style="margin:0">
+            Held by the pool: <strong><?= e(number_format((int)$pool['held_amount'])) ?></strong> credits.
+            When the pool is full, the raised credits go to its creator (<?= e($creatorRow['username'] ?? '?') ?>), who pays investors back
+            from their own balance at maturity: <strong><?= e(number_format($payoutDue)) ?></strong> credits for what's raised so far
+            (principal + <?= e((string)(float)$pool['interest_pct']) ?>%). Nothing is paid from other investors' credits.
+        </p>
+    </div>
+    <?php endif; ?>
+
+    <?php if ($pool['status'] === 'open' && $remaining > 0 && pools_enabled()): ?>
         <div class="card">
             <h2>Invest</h2>
 
@@ -2536,6 +2687,8 @@ function render_pool(array $user, array $pool): void
 
             <div class="actions">
                 <?php if ($pool['status'] === 'active'): ?>
+                    <p class="muted">Paying out takes <?= e(number_format(max(0, $payoutDue - (int)$pool['held_amount']))) ?> credits from <?= e($creatorRow['username'] ?? '?') ?>'s balance
+                        (they have <?= e(number_format((int)($creatorRow['credits'] ?? 0))) ?>).</p>
                     <form method="post" class="inline" onsubmit="return confirm('Mature this pool and pay investors?');">
                         <?= csrf_field() ?>
                         <input type="hidden" name="action" value="admin_mature_pool">
@@ -2559,6 +2712,9 @@ function render_pool(array $user, array $pool): void
                         <?= csrf_field() ?>
                         <input type="hidden" name="action" value="admin_refund_pool">
                         <input type="hidden" name="pool_id" value="<?= $poolId ?>">
+                        <label style="display:inline-block; margin-right:8px;" title="If the creator can't cover the whole principal, pay out pro rata whatever they have">
+                            <input type="checkbox" name="partial" value="1"> partial refund if short
+                        </label>
                         <button class="btn small danger">Refund Principal</button>
                     </form>
                 <?php endif; ?>
@@ -2604,6 +2760,48 @@ function render_admin(array $admin): void
 
     render_header($admin, 'Admin');
 ?>
+    <div class="card">
+        <h2>Pools &amp; Rating Protection</h2>
+        <form method="post">
+            <?= csrf_field() ?>
+            <input type="hidden" name="action" value="admin_save_trust">
+
+            <label>
+                <input type="checkbox" name="pools_enabled" value="1" <?= pools_enabled() ? 'checked' : '' ?>>
+                Pools are on (off: the Pools tab is hidden, no new pools or investments; existing pools can still be matured or refunded)
+            </label>
+
+            <p class="muted">A rating is always saved with its comment, but it only counts toward someone's score when all of these hold:</p>
+
+            <label for="rate_min_loan">Minimum loan size for a rating to count (credits)</label>
+            <input type="number" id="rate_min_loan" name="rate_min_loan" min="0" step="1" value="<?= e($settings['rate_min_loan'] ?? '100') ?>">
+
+            <label for="starting_credits">Starting credits for new accounts (0 = none)</label>
+            <input type="number" id="starting_credits" name="starting_credits" min="0" step="1" value="<?= e($settings['starting_credits'] ?? (string)STARTING_CREDITS) ?>">
+
+            <label>
+                <input type="checkbox" name="rating_comments" value="1" <?= (($settings['rating_comments'] ?? '1') === '1') ? 'checked' : '' ?>>
+                Rating comments on (off: no comment box, and existing comments are hidden - not deleted)
+            </label>
+
+            <label for="rate_min_credits">Rater must hold at least (credits)<?= (int)($settings['starting_credits'] ?? STARTING_CREDITS) > 0 ? ' &mdash; new accounts start with ' . (int)$settings['starting_credits'] . ', so keep this above that' : '' ?></label>
+            <input type="number" id="rate_min_credits" name="rate_min_credits" min="0" step="1" value="<?= e($settings['rate_min_credits'] ?? '1500') ?>">
+
+            <label for="rate_min_age_days">Rater's account at least this many days old</label>
+            <input type="number" id="rate_min_age_days" name="rate_min_age_days" min="0" step="1" value="<?= e($settings['rate_min_age_days'] ?? '7') ?>">
+
+            <p class="muted">Plus: only one rating per pair of accounts counts (repeat mini-loans between the same two accounts don't stack).</p>
+
+            <label for="rate_prior_weight">Starting baseline weight (everyone starts at 3 stars with this weight; higher = harder to inflate)</label>
+            <input type="number" id="rate_prior_weight" name="rate_prior_weight" min="0" max="100" step="0.1" value="<?= e($settings['rate_prior_weight'] ?? '1') ?>">
+
+            <label for="auto_min_weight">Auto-lend: minimum trusted rating weight (a brand-new account's rating weighs 0.05, a top-rated user's 3)</label>
+            <input type="number" id="auto_min_weight" name="auto_min_weight" min="0" step="0.1" value="<?= e($settings['auto_min_weight'] ?? '9') ?>">
+
+            <p><button class="btn">Save Pool &amp; Rating Settings</button></p>
+        </form>
+    </div>
+
     <div class="card">
         <h2>Automatic Admin Lending</h2>
 
@@ -2725,6 +2923,16 @@ function render_admin(array $admin): void
 |--------------------------------------------------------------------------
 */
 
+$isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+    || strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https';
+if (FORCE_HTTPS && PHP_SAPI !== 'cli') {
+    if (!$isHttps) {
+        header('Location: https://' . ($_SERVER['HTTP_HOST'] ?? 'localhost') . ($_SERVER['REQUEST_URI'] ?? '/'), true, 301);
+        exit;
+    }
+    header('Strict-Transport-Security: max-age=31536000');
+}
+
 if (!is_dir(DATA_DIR)) {
     if (!@mkdir(DATA_DIR, 0775, true)) {
         exit('Could not create data directory.');
@@ -2805,7 +3013,7 @@ session_set_cookie_params([
     'lifetime' => 0,
     'path' => '/',
     'domain' => '',
-    'secure' => false, // Set true if forcing HTTPS.
+    'secure' => $isHttps,   // cookie only over https when the site is on https
     'httponly' => true,
     'samesite' => 'Lax',
 ]);
@@ -2858,6 +3066,9 @@ switch ($page) {
 
     case 'pools':
         $user = require_user();
+        if (!pools_enabled() && !$user['is_admin'] && !user_has_pool_stake((int)$user['id'])) {
+            redirect(url(['page' => 'dashboard']));
+        }
         render_pools($user);
         break;
 
@@ -2866,7 +3077,7 @@ switch ($page) {
         $poolId = (int)($_GET['id'] ?? 0);
         $pool = fetch_pool_full($poolId);
 
-        if (!$pool) {
+        if (!$pool || (!pools_enabled() && !$user['is_admin'] && !user_has_pool_stake((int)$user['id'], $poolId))) {
             flash('Pool not found.');
             redirect(url(['page' => 'pools']));
         }
